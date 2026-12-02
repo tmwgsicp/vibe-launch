@@ -13,6 +13,7 @@ import { readOps } from "./core/oplog.js";
 import { doctor, installDocker } from "./core/doctor.js";
 import { applyProxy, setupProxy, addCert } from "./core/proxy.js";
 import { lintConfig } from "./core/lint.js";
+import { listZones, listRecords, pointRecord } from "./core/dns.js";
 import { advise } from "./core/advise.js";
 import { preDeploy } from "./core/predeploy.js";
 import { checkExposure } from "./core/portcheck.js";
@@ -250,7 +251,7 @@ export async function startMcp() {
         const cur = p.proxy;
         const d = domain || cur?.domain;
         if (!d) return { ...text({ error: "项目还没有 proxy 配置，需要传 domain" }), isError: true };
-        p.proxy = { domain: d, upstream: upstream || cur?.upstream || "127.0.0.1:8000", tls: tls ?? cur?.tls, cert: cert ?? cur?.cert };
+        p.proxy = { ...cur, domain: d, upstream: upstream || cur?.upstream || "127.0.0.1:8000", tls: tls ?? cur?.tls, cert: cert ?? cur?.cert };
         saveConfig(c);
       }
       const r = await applyProxy(loadConfig(), project);
@@ -285,6 +286,35 @@ export async function startMcp() {
       if (!fromDir && !(certFile && keyFile))
         return { ...text({ error: "需要 certFile + keyFile，或 fromDir" }), isError: true };
       const r = await addCert(loadConfig(), server, name, { certFile, keyFile, fromDir });
+      return { ...text(r), isError: !r.success };
+    }
+  );
+
+  server.tool(
+    "dns_list",
+    "查看 Cloudflare 域名（只读）：不传 zone 列出令牌能管理的域名；传 zone（如 example.com）列出它的全部 DNS 记录（类型/名称/内容/是否代理）。",
+    { zone: z.string().optional().describe("根域名，如 example.com") },
+    async ({ zone }) => {
+      try {
+        return text(zone ? await listRecords(zone) : await listZones());
+      } catch (e) {
+        return { ...text({ error: (e as Error).message }), isError: true };
+      }
+    }
+  );
+
+  server.tool(
+    "dns_point",
+    "把域名的 A 记录指向一台服务器（已登记的服务器别名或 IPv4）：已有则改、没有则建，默认开 Cloudflare 代理。" +
+      "域名开了代理时切换立刻生效、线上流量马上走新机器 —— 正式修改前先 dryRun=true 给用户看改动并得到确认。改回旧 IP 即回滚。",
+    {
+      name: z.string().describe("完整域名，如 app.example.com"),
+      target: z.string().describe("服务器别名或 IPv4"),
+      proxied: z.boolean().optional().describe("是否开 Cloudflare 代理，默认 true"),
+      dryRun: z.boolean().optional().describe("只返回会怎么改，不动"),
+    },
+    async ({ name, target, proxied, dryRun }) => {
+      const r = await pointRecord(loadConfig(), name, target, { proxied, dryRun });
       return { ...text(r), isError: !r.success };
     }
   );

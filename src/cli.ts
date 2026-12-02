@@ -20,6 +20,7 @@ import { setEnv } from "./core/env.js";
 import { watch } from "./core/watch.js";
 import { setupProxy, applyProxy, removeProxy, listProxy, addCert, listCerts } from "./core/proxy.js";
 import { readOps } from "./core/oplog.js";
+import { listZones, listRecords, pointRecord, removeRecord, saveCloudflareToken, type DnsChange } from "./core/dns.js";
 import { doctor, setDockerMirror, installDocker } from "./core/doctor.js";
 import { lintConfig } from "./core/lint.js";
 import { advise } from "./core/advise.js";
@@ -548,6 +549,67 @@ certCmd
     const certs = await listCerts(cfg(), server);
     if (!certs.length) { console.log("（还没有存证书）"); return; }
     for (const c of certs) console.log(`  ${c.name.padEnd(20)} ${c.info}`);
+  });
+
+function printDnsChange(r: DnsChange) {
+  if (!r.success) { console.error(`❌ ${r.name}：${r.error}`); process.exitCode = 1; return; }
+  const fmt = (v?: { content: string; proxied: boolean }) => (v ? `${v.content}${v.proxied ? "（代理）" : "（仅DNS）"}` : "无");
+  const verb = { create: "新建", update: "修改", unchanged: "无需改动", delete: "删除" }[r.action];
+  console.log(`${r.dryRun ? "（预演，未改动）" : "✅"} ${r.name} ${verb}：${fmt(r.before)} → ${r.action === "delete" ? "无" : fmt(r.after)}`);
+}
+
+const dnsCmd = program.command("dns").description("Cloudflare 域名：查看记录、把域名指向服务器（A 记录）、删除记录");
+dnsCmd
+  .command("token <token>")
+  .description("保存 Cloudflare API 令牌（需 Zone:Read + DNS:Edit），存到 ~/.vibe-launch/cloudflare-token.json")
+  .action((token: string) => {
+    saveCloudflareToken(token);
+    console.log("✅ 令牌已保存（不回显）。可 vl dns ls 验证");
+  });
+dnsCmd
+  .command("ls [zone]")
+  .description("不填：列出令牌能管理的域名；填域名：列出它的 A/AAAA/CNAME 记录（--all 看全部类型）")
+  .option("--all", "列出全部类型记录")
+  .action(async (zone: string | undefined, opts) => {
+    try {
+      if (!zone) {
+        for (const z of await listZones()) console.log(`  ${z.name.padEnd(30)} ${z.status}`);
+        return;
+      }
+      const recs = (await listRecords(zone)).filter((r) => opts.all || ["A", "AAAA", "CNAME"].includes(r.type));
+      for (const r of recs) console.log(`  ${r.type.padEnd(6)} ${r.name.padEnd(42)} ${r.content.padEnd(28)} ${r.proxied ? "代理" : "仅DNS"}`);
+    } catch (e) { console.error(`❌ ${(e as Error).message}`); process.exitCode = 1; }
+  });
+dnsCmd
+  .command("point <name> <target>")
+  .description("把域名的 A 记录指向目标（IPv4 或已登记的服务器别名）；已有则改、没有则建，默认开 Cloudflare 代理")
+  .option("--no-proxy", "不开 Cloudflare 代理（仅 DNS，灰色云朵）")
+  .option("--dry-run", "只显示会怎么改，不动")
+  .option("-y, --yes", "跳过二次确认")
+  .action(async (name: string, target: string, opts) => {
+    const preview = await pointRecord(cfg(), name, target, { proxied: opts.proxy, dryRun: true });
+    printDnsChange(preview);
+    if (!preview.success || opts.dryRun || preview.action === "unchanged") return;
+    if (!opts.yes) {
+      const ok = await confirm(`确认修改 ${preview.name}？线上访问会立刻切过去 [y/N] `);
+      if (!ok) { console.log("已取消"); return; }
+    }
+    printDnsChange(await pointRecord(cfg(), name, target, { proxied: opts.proxy }));
+  });
+dnsCmd
+  .command("rm <name>")
+  .description("删除域名的 A 记录（只有一条时才删）")
+  .option("--dry-run", "只显示会删什么，不动")
+  .option("-y, --yes", "跳过二次确认")
+  .action(async (name: string, opts) => {
+    const preview = await removeRecord(name, { dryRun: true });
+    printDnsChange(preview);
+    if (!preview.success || opts.dryRun) return;
+    if (!opts.yes) {
+      const ok = await confirm(`确认删除 ${preview.name} 的 A 记录？该域名会立刻无法访问 [y/N] `);
+      if (!ok) { console.log("已取消"); return; }
+    }
+    printDnsChange(await removeRecord(name));
   });
 
 program

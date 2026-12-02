@@ -132,6 +132,21 @@ vibe-launch proxy cert ls prod   # 看已存的证书和到期时间
 >
 > 写进 1Panel 的站点不会出现在 1Panel 面板的网站列表里，用 `vibe-launch proxy ls prod` 查看、`proxy rm` 下线。同一个域名已在 1Panel 里建过站点时，`apply` 会拒绝，避免两个配置抢一个域名。
 
+### Cloudflare 域名（`vl dns`）
+
+用 Cloudflare API 令牌（权限：Zone 读 + DNS 编辑）管理 A 记录，换服务器时把域名切过去：
+
+```bash
+vibe-launch dns token <令牌>          # 存到 ~/.vibe-launch/cloudflare-token.json，不回显；也可设 CLOUDFLARE_API_TOKEN
+vibe-launch dns ls                     # 令牌能管理的域名
+vibe-launch dns ls example.com         # 该域名的 A/AAAA/CNAME 记录（--all 看全部）
+vibe-launch dns point app.example.com new-server --dry-run   # 先看会怎么改
+vibe-launch dns point app.example.com new-server             # 二次确认后修改；默认开代理，--no-proxy 关
+vibe-launch dns rm app.example.com
+```
+
+目标可以是清单里的服务器别名或 IPv4。同名有 CNAME/AAAA 或多条 A 记录时拒绝修改，避免改错。开了橙色云朵时切换立刻生效，改回旧 IP 就是回滚。每次修改记入操作日志。AI 侧对应 MCP 工具 `dns_list`、`dns_point`。
+
 ## 🛠 复杂运维：从"手搓 SSH"收进 vl
 
 常规「部署当前代码」`deploy` 就够；但**事故响应 / 带 DB 迁移 / 灰度上线**这类要细粒度控制、穿透执行、步骤间验证的活，也不用再手搓一堆 `ssh … docker exec …`：
