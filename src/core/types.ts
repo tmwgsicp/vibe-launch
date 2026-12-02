@@ -58,6 +58,35 @@ export interface ProxyConfig {
   /** 用已存到服务器的证书（vl proxy cert add 的名字），如 Cloudflare 源站证书。
    *  不填：Caddy 自动签 Let's Encrypt；1Panel OpenResty 机器必须填。 */
   cert?: string;
+  /** 按路径分流（目前仅 Caddy）。没匹配上的请求走 upstream。 */
+  routes?: ProxyRoute[];
+  /** 请求体上限，如 "50MB"（Caddy 默认不限）。 */
+  maxBodySize?: string;
+  /** 响应压缩（gzip/zstd）。 */
+  compress?: boolean;
+  /** 加 HSTS 头（max-age=31536000）。 */
+  hsts?: boolean;
+  /** 前面挂了 Cloudflare 代理时填 "cloudflare"：信任 CF 出口段，保留真实访客 IP 在 X-Forwarded-For 第一位。 */
+  trustedProxies?: "cloudflare";
+  /** 源站只接受这里来的连接（"cloudflare"=CF 出口段），其余直接断开，防绕过 CF 直打源站 IP。 */
+  onlyFrom?: "cloudflare";
+}
+
+/** 一条路径规则：path 以 * 结尾为前缀匹配，否则精确匹配。upstream/rewrite、respond、redirect 三选一。 */
+export interface ProxyRoute {
+  path: string;
+  /** 反代到这个 host:port；不填且没 respond/redirect 时用站点的 upstream。 */
+  upstream?: string;
+  /** 转发前把路径改写成这个。 */
+  rewrite?: string;
+  /** 直接返回固定响应。 */
+  respond?: { status: number; body?: string; contentType?: string };
+  /** 302 跳转到这个 URL。 */
+  redirect?: string;
+  /** 流式/长连接（MCP、SSE）：立即刷新、不缓冲。 */
+  stream?: boolean;
+  /** 额外响应头。 */
+  headers?: Record<string, string>;
 }
 
 export interface FrontendConfig {

@@ -71,20 +71,93 @@ function parseDomains(p: ProxyConfig): string[] {
   return domains;
 }
 
-/** Caddy 站点块。tls=false 加 http:// 前缀关掉自动 HTTPS；配了 cert 则用自带证书、不去签。 */
+// Cloudflare 出口 IP 段（https://www.cloudflare.com/ips/，多年稳定）。
+const CLOUDFLARE_RANGES = [
+  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+  "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+  "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+  "2a06:98c0::/29", "2c0f:f248::/32",
+];
+
+const validPath = (s: string) => /^\/[A-Za-z0-9._~\-\/]*\*?$/.test(s);
+// Caddyfile 双引号字符串：转义反斜杠和引号，禁止换行
+const cq = (s: string) => {
+  if (/[\r\n]/.test(s)) throw new Error(`配置值不能含换行：${s.slice(0, 40)}`);
+  return `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+};
+
+function validateRoutes(p: ProxyConfig) {
+  if (p.maxBodySize && !/^\d+(KB|MB|GB)$/i.test(p.maxBodySize)) throw new Error(`proxy.maxBodySize 应形如 50MB：${p.maxBodySize}`);
+  if (p.trustedProxies && p.trustedProxies !== "cloudflare") throw new Error(`proxy.trustedProxies 目前只支持 "cloudflare"`);
+  if (p.onlyFrom && p.onlyFrom !== "cloudflare") throw new Error(`proxy.onlyFrom 目前只支持 "cloudflare"`);
+  for (const r of p.routes || []) {
+    if (!validPath(r.path)) throw new Error(`proxy.routes 路径非法（以 / 开头，可用 * 结尾表示前缀）：${r.path}`);
+    const kinds = [r.upstream || r.rewrite ? "proxy" : "", r.respond ? "respond" : "", r.redirect ? "redirect" : ""].filter(Boolean);
+    if (kinds.length > 1) throw new Error(`proxy.routes ${r.path}：upstream/rewrite、respond、redirect 只能选一种`);
+    if (r.upstream && !validUpstream(r.upstream)) throw new Error(`proxy.routes ${r.path} 上游非法：${r.upstream}`);
+    if (r.rewrite && !validPath(r.rewrite)) throw new Error(`proxy.routes ${r.path} rewrite 非法：${r.rewrite}`);
+    if (r.respond && !(Number.isInteger(r.respond.status) && r.respond.status >= 100 && r.respond.status <= 599))
+      throw new Error(`proxy.routes ${r.path} respond.status 非法`);
+    if (r.redirect && !/^https?:\/\/[^\s"]+$/.test(r.redirect)) throw new Error(`proxy.routes ${r.path} redirect 应是 http(s) URL`);
+    for (const k of Object.keys(r.headers || {})) if (!/^[A-Za-z0-9-]+$/.test(k)) throw new Error(`proxy.routes ${r.path} 头名非法：${k}`);
+  }
+}
+
+/** 一段 reverse_proxy（带真实 IP 信任、流式选项）。 */
+function caddyProxy(upstream: string, p: ProxyConfig, stream: boolean, indent: string): string[] {
+  const opts: string[] = [];
+  if (p.trustedProxies === "cloudflare") opts.push(`trusted_proxies ${CLOUDFLARE_RANGES.join(" ")}`);
+  if (stream) opts.push("flush_interval -1");
+  if (!opts.length) return [`${indent}reverse_proxy ${upstream}`];
+  return [`${indent}reverse_proxy ${upstream} {`, ...opts.map((o) => `${indent}\t${o}`), `${indent}}`];
+}
+
+/** Caddy 站点块。tls=false 加 http:// 前缀关掉自动 HTTPS；配了 cert 则用自带证书、不去签。
+ *  routes 生成互斥的 handle 块（Caddy 按路径具体程度排序：长路径优先、同前缀时精确优先），兜底走 upstream。 */
 function caddyBlock(proj: string, p: ProxyConfig, engine: Engine): string {
   const domains = parseDomains(p);
+  validateRoutes(p);
   const tls = p.tls !== false;
   const addr = tls ? domains.join(", ") : domains.map((d) => `http://${d}`).join(", ");
   const c = tls && p.cert ? certPaths(engine, p.cert) : null;
-  const tlsLine = c ? `\ttls ${c.cert} ${c.key}\n` : "";
-  return `# managed by vibe-launch (project: ${proj}) — 勿手改，用 vl proxy apply/rm\n${addr} {\n${tlsLine}\treverse_proxy ${p.upstream}\n}\n`;
+  const L: string[] = [`# managed by vibe-launch (project: ${proj}) — 勿手改，用 vl proxy apply/rm`, `${addr} {`];
+  if (c) L.push(`\ttls ${c.cert} ${c.key}`);
+  // 按直连对端 IP（remote_ip，不看转发头）判断；带命名匹配器的 handle 排在所有路径 handle 之前（已用 caddy adapt 核对）。
+  if (p.onlyFrom === "cloudflare")
+    L.push(`\t@not_cloudflare not remote_ip ${CLOUDFLARE_RANGES.join(" ")}`, `\thandle @not_cloudflare {`, `\t\tabort`, `\t}`);
+  if (p.maxBodySize) L.push(`\trequest_body {`, `\t\tmax_size ${p.maxBodySize.toUpperCase()}`, `\t}`);
+  if (p.compress) L.push(`\tencode zstd gzip`);
+  if (p.hsts && tls) L.push(`\theader Strict-Transport-Security "max-age=31536000"`);
+  for (const r of p.routes || []) {
+    L.push(`\thandle ${r.path} {`);
+    for (const [k, v] of Object.entries(r.headers || {})) L.push(`\t\theader ${k} ${cq(v)}`);
+    if (r.respond) {
+      if (r.respond.contentType) L.push(`\t\theader Content-Type ${cq(r.respond.contentType)}`);
+      L.push(`\t\trespond ${r.respond.body !== undefined ? cq(r.respond.body) + " " : ""}${r.respond.status}`);
+    } else if (r.redirect) {
+      L.push(`\t\tredir ${cq(r.redirect)} 302`);
+    } else {
+      if (r.rewrite) L.push(`\t\trewrite * ${r.rewrite}`);
+      L.push(...caddyProxy(r.upstream || p.upstream, p, !!r.stream, "\t\t"));
+    }
+    L.push(`\t}`);
+  }
+  if (p.routes?.length) {
+    L.push(`\thandle {`, ...caddyProxy(p.upstream, p, false, "\t\t"), `\t}`);
+  } else {
+    L.push(...caddyProxy(p.upstream, p, false, "\t"));
+  }
+  L.push(`}`);
+  return L.join("\n") + "\n";
 }
 
 /** OpenResty server 块，写法对齐 1Panel 自己生成的站点（http 跳 https、WebSocket 头）。 */
 function openrestyBlock(proj: string, p: ProxyConfig, engine: Engine): string {
   const domains = parseDomains(p);
   const tls = p.tls !== false;
+  if (p.routes?.length || p.maxBodySize || p.compress || p.hsts || p.trustedProxies || p.onlyFrom)
+    throw new Error("proxy.routes / maxBodySize / compress / hsts / trustedProxies / onlyFrom 目前只支持 Caddy；1Panel OpenResty 机器请在 1Panel 里配");
   if (tls && !p.cert)
     throw new Error("这台机由 1Panel OpenResty 管 80/443，HTTPS 需要自带证书：先 vl proxy cert add，再给项目配 proxy.cert（或 tls=false 只走 http）");
   const lines = [
